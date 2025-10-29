@@ -104,4 +104,13 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  
+  //MLFQ
+  int qlevel;			//현재 MLFQ레벨
+  int time_slice_left;		//남은 퀀텀(tick)
+  uint64 cpu_ticks;		//누적 cpu틱(통계용, 선택임,테스트 이후에 제거하자.)
+  int in_mlfq;			//하이브리드 대비 플래그
+
+  struct proc *mlfq_next;	//MLFQ큐 연결용 링크!
+
 };

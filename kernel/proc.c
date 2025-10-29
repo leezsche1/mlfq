@@ -26,6 +26,145 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+
+//okay, this is for mlfq scheduling.
+//it is initialized at mlfq_init.
+struct{
+  struct spinlock lock;
+  struct proc *head[NLEVEL];
+  struct proc *tail[NLEVEL];
+  uint ticks_last_boost;
+}mlfq;
+
+void
+mlfq_init(void)
+{
+  initlock(&mlfq.lock, "mlfq");
+  for(int i = 0; i < NLEVEL; i++){
+    mlfq.head[i] = 0;
+    mlfq.tail[i] = 0;
+  }
+  mlfq.ticks_last_boost = 0;
+}
+
+static void
+__enqueue_nolock(struct proc *p, int lvl)
+{
+  p->mlfq_next = 0;
+  if(mlfq.tail[lvl]){			//c언어에서 조건문 안에 변수만 있을 때는 mlfq.tail[lvl]==0으로 된다
+    mlfq.tail[lvl]->mlfq_next = p;
+  } else{
+    mlfq.head[lvl] = p;
+  }
+  mlfq.tail[lvl] = p;
+}
+
+static struct proc*
+__dequeue_from_level_nolock(int lvl)
+{
+  struct proc *p = mlfq.head[lvl];
+  if(!p) return 0;
+  mlfq.head[lvl] = p->mlfq_next;
+  if(mlfq.head[lvl] == 0){
+    mlfq.tail[lvl] = 0;
+  }
+  p->mlfq_next = 0;
+  return p;
+}
+
+void 
+mlfq_enqueue(struct proc *p, int lvl)
+{
+  acquire(&mlfq.lock);
+  __enqueue_nolock(p,lvl);
+  release(&mlfq.lock);
+}
+
+struct proc*
+mlfq_dequeue_highest(void)
+{
+  acquire(&mlfq.lock);
+  for(int lvl = 0; lvl < NLEVEL; lvl++){
+    if(mlfq.head[lvl]){
+      struct proc *p = __dequeue_from_level_nolock(lvl);
+      release(&mlfq.lock);
+      return p;
+    }
+  }
+  release(&mlfq.lock);
+  return 0;
+}
+
+int
+mlfq_empty(void) //큐 전체가 비었는지 확인!
+{
+  int empty = 1;
+  acquire(&mlfq.lock);
+  for(int i = 0; i < NLEVEL; i++){
+    if(mlfq.head[i]){
+      empty = 0;
+      break;
+    }
+  }
+  release(&mlfq.lock);
+  return empty;
+
+}
+
+//remove a proc in queue
+void
+mlfq_remove_if_present(struct proc *p)
+{
+  acquire(&mlfq.lock);
+  for(int lvl = 0; lvl < NLEVEL; lvl++){
+    struct proc *prev = 0;
+    struct proc *cur = mlfq.head[lvl];
+    while(cur){         //mlfq lvl번째 큐에 proc이 있다면 반복
+      if(cur == p){     //현재 proc이 찾던 p라면
+        if(prev){       //그리고 cur 이전에 proc이 존재한다면, 그리고 그 proc은 prev.
+          prev->mlfq_next = cur->mlfq_next;  //cur 이전 proc과 cur 다음 proc을 연결, cur은 삭제 예정.
+	} else{
+          mlfq.head[lvl] = cur->mlfq_next;   //p가 첫 cur이면, head값을 cur다음 proc으로 설정.
+	}
+	if(mlfq.tail[lvl] == cur){           //이건 마지막 값에 cur이 존재한다면 cur이전값을 꼬리값으로 설정
+          mlfq.tail[lvl] = prev;
+	}
+	cur->mlfq_next = 0;
+	release(&mlfq.lock);
+        return;
+      }
+      prev = cur;
+      cur = cur->mlfq_next;
+    }
+  }
+  release(&mlfq.lock);
+}
+
+//re-loacate all proc to first queue... starvation will be prevented:)
+//이렇게 큐에서 proc들을 모두 삭제하면 언제 넣어주나? 
+//scheduler에서 다시 넣어준다. 큐에 proc이 없다면, proc들을 순회하면서 runnable들을 본인 레벨에 맞는 큐에
+//삽입한다. 그리고 다시 스케쥴러는 본인 일 하러가는 걸로.	
+void
+mlfq_priority_boost_all(void)
+{
+  acquire(&mlfq.lock);
+  for(int lvl = 0; lvl < NLEVEL; lvl++){
+    mlfq.head[lvl] = 0;
+    mlfq.tail[lvl] = 0;
+  }
+  mlfq.ticks_last_boost = ticks;
+  release(&mlfq.lock);
+
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++){
+    if(p->state == RUNNABLE || p->state == RUNNING || p->state == SLEEPING){
+      p->qlevel = 0;
+      p->time_slice_left = mlfq_quantum(0);
+    }
+  }
+}
+
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -145,6 +284,14 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+
+  //mlfq
+  p->in_mlfq = 1;
+  p->qlevel = 0;
+  p->time_slice_left = mlfq_quantum(0);
+  p->cpu_ticks = 0;
+  p->mlfq_next = 0;
+  //mlfq
 
   return p;
 }
@@ -320,6 +467,13 @@ fork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  //mlfq custumizing.
+  if(np->in_mlfq){
+    np->qlevel = 0;
+    np->time_slice_left = mlfq_quantum(0);
+    mlfq_enqueue(np,0);
+  }
+  //mlfq custumizing.
   release(&np->lock);
 
   return pid;
@@ -375,6 +529,11 @@ exit(int status)
   
   acquire(&p->lock);
 
+  //mlfq custumizing
+  if(p->in_mlfq){
+    mlfq_remove_if_present(p);
+  }
+  //mlfq custumizing
   p->xstate = status;
   p->state = ZOMBIE;
 
@@ -434,6 +593,8 @@ wait(uint64 addr)
   }
 }
 
+
+//이거는 scheduler2로 남겨놓자. I wrote scheduler() for mlfq below it.
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -442,7 +603,7 @@ wait(uint64 addr)
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
 void
-scheduler(void)
+scheduler2(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
@@ -480,6 +641,55 @@ scheduler(void)
   }
 }
 
+//this is real scheduler() xv6 use for mlfq.
+void
+scheduler(void)
+{
+  struct cpu *c = mycpu();
+  c->proc = 0;							//현재 cpu 의 proc 대상은 없음.
+
+  for(;;){
+    intr_on();							//하드웨어 인터럽트 허용
+								//그래야 스케줄러 루프에서 당장 실행할
+								//RUNNABLE프로세스가 없을 때,
+								//타이머/디바이스 인터럽트로 꺠어날 수 있게
+								//반드시 켜놓아야함.
+    struct proc *p = mlfq_dequeue_highest();			//다음proc 뽑아내기
+
+    if(p==0){							//그런데 proc이 없다면
+      for(struct proc *q = proc; q < &proc[NPROC]; q++){	//혹시 모를 모든 proc 중에
+        if(q->state == RUNNABLE && q->in_mlfq){			//RUNNABLE이면서 mlfq대상이 있따면
+   
+	mlfq_enqueue(q, q->qlevel);				//예를 들어 usertrap kerneltrap에서
+								//boost_all을 했을 수도 있듯이
+								//다시 큐에 집어 넣어준다.
+	}
+      }
+      p = mlfq_dequeue_highest();				//이제 다시 뽑아보기
+      if(p==0){							//그런데도 없다? 인터럽트 대기.
+        asm volatile("wfi");					//gpt said it is 어셈블리.
+	continue;						//wait for interrupt. intr_on()과 연관있음.
+      }
+    }
+    
+    acquire(&p->lock);
+    if(p->state == RUNNABLE){
+      p->state = RUNNING;
+      mycpu()->proc = p;
+
+      swtch(&mycpu()->context, &p->context);
+
+      mycpu()->proc = 0;
+    }
+    release(&p->lock);
+  }
+}
+
+
+
+
+
+
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
 // intena because intena is a property of this
@@ -513,8 +723,25 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+
+  if(p->in_mlfq){					//프로세스가 mlfq 대상이라면,
+    if(p->time_slice_left == 0){			//프로세스의 시간이 모두 소모됐다면
+      
+      if(p->qlevel < NLEVEL-1){				//프로세스의 mlfq level이 최고레벨 전이라면
+        p->qlevel++;					//큐레벨 상승!
+      }
+      p->time_slice_left = mlfq_quantum(p->qlevel);	//큐레벨에 맞는 time quantum 새로 부여
+
+    }
+  }
+
   p->state = RUNNABLE;
-  sched();
+
+  if(p->in_mlfq){
+    mlfq_enqueue(p, p->qlevel);				//레벨에 맞는 mlfq에 삽입하기
+  }
+
+  sched();						//스케쥴링 진행!
   release(&p->lock);
 }
 
@@ -563,6 +790,12 @@ sleep(void *chan, struct spinlock *lk)
   p->chan = chan;
   p->state = SLEEPING;
 
+  //mlfq custumizing
+  if(p->in_mlfq){
+    mlfq_remove_if_present(p);
+  }
+  //mlfq_custumizing
+
   sched();
 
   // Tidy up.
@@ -585,6 +818,13 @@ wakeup(void *chan)
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
         p->state = RUNNABLE;
+
+	//mlfq custumizing
+	if(p->in_mlfq){				//MLFQ proc이 i/o 복귀하면 우리는 레벨 유지,퀀텀 리셋 약속
+          p->time_slice_left = mlfq_quantum(p->qlevel);
+	  mlfq_enqueue(p, p->qlevel);
+	}
+	//mlfq custumizing
       }
       release(&p->lock);
     }

@@ -16,6 +16,16 @@ void kernelvec();
 
 extern int devintr();
 
+//THIS is for MLFQ
+extern void mlfq_priority_boost_all(void);
+extern struct{
+  struct spinlock lock;
+  struct proc *head[NLEVEL];
+  struct proc *tail[NLEVEL];
+  uint ticks_last_boost;
+}mlfq;      //proc.c에 전역 변수로 선언된 것을 extern선언으로 가져온다.
+
+
 void
 trapinit(void)
 {
@@ -77,8 +87,26 @@ usertrap(void)
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  //
+  // MLFQ를 세팅하기 위해서는 이 조건문 내부를 변경해야한다.
+  if(which_dev == 2){						//timer interrupt라면!
+    struct proc *p = myproc();
+    if(p && p->state == RUNNING && p->in_mlfq){			//현재 실행중이고 MLFQ대상이라면
+      if(p->time_slice_left > 0){				//아직 실행 time이 남아있다면
+        p->time_slice_left--;					//time_slice_left--;
+      }    
+    }
+
+    if(ticks - mlfq.ticks_last_boost >= BOOST_TICKS){		//BOOST_TICKS가 되면
+      mlfq_priority_boost_all();				//MLFQ전면 초기화!
+    }								//이후 scheduler()에서 proc[NPROC]을
+								//순회하며 다시 큐를 채워준다
+
+    if(p->time_slice_left == 0){
+      yield(); // 스케쥴링!
+    }
+
+  }
 
   usertrapret();
 }
@@ -150,10 +178,26 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2 && myproc() != 0)
-    yield();
+  // give up the CPU if this is a timer interrupt
+  // 여기도 usertrap과 마찬가지다. kernel모드에서도 timer interrupt발생 가능..
+  // interrupt turn off only when it has a lock. 
+  if(which_dev == 2 && myproc() != 0){
+    struct proc *p = myproc();
+    if(p && p->state == RUNNING && p->in_mlfq){
+      if(p->time_slice_left > 0){
+        p->time_slice_left--;
+      }
+    }
 
+    if(ticks - mlfq.ticks_last_boost >= BOOST_TICKS){
+      mlfq_priority_boost_all();
+    }
+
+    if(p->time_slice_left == 0){
+      yield();
+    }
+
+  }
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
   w_sepc(sepc);

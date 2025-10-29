@@ -128,6 +128,14 @@ exec(char *path, char **argv)
   p->trapframe->sp = sp; // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
+  //mlfq custumizing!
+  p->in_mlfq = 1;
+  p->qlevel = 0;
+  p->time_slice_left = mlfq_quantum(0);
+  p->cpu_ticks = 0;
+  p->mlfq_next = 0;
+  //mlfq custumizing!
+
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 
  bad:

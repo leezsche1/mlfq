@@ -13,3 +13,11 @@
 #define MAXPATH      128   // maximum file path name
 #define USERSTACK    1     // user stack pages
 
+//MLFQ
+#define NLEVEL       3
+#define BOOST_TICKS  300
+
+static inline int mlfq_quantum(int lvl){
+  static const int q[NLEVEL] = {5, 10, 20};
+  return q[lvl];
+}

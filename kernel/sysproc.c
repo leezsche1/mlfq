@@ -7,6 +7,13 @@
 #include "proc.h"
 
 uint64
+sys_hello(void)
+{
+  printf("hello, world\n");
+  return 0;
+}
+
+uint64
 sys_exit(void)
 {
   int n;

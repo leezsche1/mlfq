@@ -185,5 +185,15 @@ void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
 
+
+// proc.c 내부 mlfq
+void            mlfq_init(void);
+void            mlfq_enqueue(struct proc *p, int lvl);
+struct proc*    mlfq_dequeue_highest(void);
+int             mlfq_empty(void);
+void            mlfq_remove_if_present(struct proc *p);
+void            mlfq_priority_boost_all(void);
+
+
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
